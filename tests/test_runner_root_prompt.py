@@ -63,6 +63,7 @@ def _patch_engine_scaffold(
         llm=types.SimpleNamespace(
             model="openai/gpt-4o",
             root_model=None,
+            effort_models=[],
             reasoning_effort="high",
             force_required_tool_choice=False,
             parallel_tool_calls=False,
@@ -363,6 +364,66 @@ async def test_root_model_runs_the_root_alone_on_that_model(
         "supports_images": False,
     }
     assert (root["run_config"] is spawned["run_config"]) is (root_model is None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("effort_models", "effort_levels", "models", "built"),
+    [
+        (
+            ["openai/low", "openai/gpt-4o", "openai/high"],
+            3,
+            ["openai/low", "openai/gpt-4o", "openai/high", None],
+            # The main model has an entry too, so a resume restores a sub-agent given it.
+            {"openai/low", "openai/gpt-4o", "openai/high"},
+        ),
+        # One model leaves the root nothing to choose: every sub-agent runs on it.
+        (["openai/only"], 0, ["openai/only"], {"openai/only"}),
+    ],
+)
+async def test_effort_models_give_each_sub_agent_the_model_at_its_effort(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    effort_models: list[str],
+    effort_levels: int,
+    models: list[str | None],
+    built: set[str],
+) -> None:
+    captured = _patch_engine_scaffold(monkeypatch, tmp_path, {})
+    llm = cast("Any", runner).load_settings().llm
+    llm.effort_models = effort_models
+    llm.api_type = llm.api_base = None
+    spawned: list[dict[str, Any]] = []
+
+    async def _start_child_agent(**kwargs: Any) -> dict[str, Any]:
+        spawned.append(kwargs)
+        return {"success": True}
+
+    async def _spawn_then_stop(*_args: Any, **kwargs: Any) -> None:
+        spawn = kwargs["context"]["spawn_child_agent"]
+        for effort in range(1, effort_levels + 1):
+            await spawn(name="Recon", effort=effort)
+        await spawn(name="Recon")
+        raise _make_rate_limit_error()
+
+    monkeypatch.setattr(runner, "start_child_agent", _start_child_agent)
+    monkeypatch.setattr(runner, "run_agent_loop", _spawn_then_stop)
+
+    await runner.run_strix_scan(
+        scan_config={"targets": [], "scan_mode": "deep"},
+        scan_id="scan-effort-models",
+        image="img",
+        coordinator=AgentCoordinator(),
+    )
+
+    assert captured["kwargs"]["effort_levels"] == effort_levels
+    assert [call.get("model") for call in spawned] == models
+    child_models = spawned[0]["child_models"]
+    assert set(child_models) == built
+    for name, child_model in child_models.items():
+        assert child_model.run_config.model == name
+        assert child_model.context[LLM_MODEL_KEY] == name
+    assert spawned[0]["run_config"].model == "openai/gpt-4o"
 
 
 @pytest.mark.parametrize("interactive", [False, True])

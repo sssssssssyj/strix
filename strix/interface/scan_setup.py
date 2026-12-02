@@ -110,6 +110,7 @@ async def preflight_model_connection(
         StrixProvider,
         configure_sdk_model_defaults,
         provider_for_model,
+        resolve_effort_models,
         resolve_root_model,
     )
 
@@ -127,21 +128,31 @@ async def preflight_model_connection(
     )
 
     llm = resolved_settings.llm
-    root_model = ""
     try:
-        root_model = resolve_root_model(model_name, resolved_settings)
-        if not root_model:
-            return
-        await preflight_request(
-            provider_for_model(root_model, resolved_settings).get_model(root_model),
-            model_name=root_model,
-            extra_headers=llm.extra_headers,
-            extra_body=llm.extra_body,
-            timeout=llm.preflight_timeout,
-            api_base_setting="LLM_API_BASE",
-        )
+        others = [
+            *resolve_effort_models(model_name, resolved_settings),
+            resolve_root_model(model_name, resolved_settings),
+        ]
     except Exception as exc:
-        raise ModelConnectionError(root_model or model_name, exc) from exc
+        raise ModelConnectionError(model_name, exc) from exc
+
+    async def _preflight(name: str) -> None:
+        try:
+            await preflight_request(
+                provider_for_model(name, resolved_settings).get_model(name),
+                model_name=name,
+                extra_headers=llm.extra_headers,
+                extra_body=llm.extra_body,
+                timeout=llm.preflight_timeout,
+                api_base_setting="LLM_API_BASE",
+            )
+        except Exception as exc:
+            raise ModelConnectionError(name, exc) from exc
+
+    # The main model was checked above.
+    await asyncio.gather(
+        *(_preflight(name) for name in dict.fromkeys(others) if name and name != model_name)
+    )
 
 
 async def preflight_request(

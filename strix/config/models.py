@@ -49,7 +49,7 @@ from strix.llm.provider_errors import ProviderFailure, classify_provider_failure
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Sequence
 
     from agents.agent_output import AgentOutputSchemaBase
     from agents.handoffs import Handoff
@@ -794,17 +794,38 @@ def resolve_root_model(main_model: str, settings: Settings, override: str | None
     name = (override or settings.llm.root_model or "").strip()
     if not name or name == main_model.strip():
         return ""
+    _require_main_connection("STRIX_ROOT_LLM", name, main_model, settings)
+    return name
+
+
+def resolve_effort_models(
+    main_model: str, settings: Settings, override: Sequence[str] | None = None
+) -> list[str]:
+    """The sub-agent models from lowest to highest effort, or ``[]`` when none are set.
+
+    Each is called with the main model's key, base URL and extra request fields,
+    so each has to be on the same provider. ``override`` is used in place of
+    ``STRIX_EFFORT_LLMS``.
+    """
+    configured = settings.llm.effort_models if override is None else override
+    names = [name.strip() for name in configured if name.strip()]
+    for name in names:
+        _require_main_connection("STRIX_EFFORT_LLMS", name, main_model, settings)
+    return names
+
+
+def _require_main_connection(setting: str, name: str, main_model: str, settings: Settings) -> None:
+    """Refuse a second model that the main model's key and endpoint cannot serve."""
     # Behind one LLM_API_BASE every model goes to that endpoint, whatever its prefix.
     same_endpoint = bool(settings.llm.api_base) and not (
         codex.subscription_model(name) or codex.subscription_model(main_model)
     )
     if not same_endpoint and _credentials_route(name) != _credentials_route(main_model):
         raise ValueError(
-            f"STRIX_ROOT_LLM={name} is on a different provider than STRIX_LLM={main_model}. "
-            "The root model uses the main model's key and endpoint, so both must be on "
+            f"{setting}={name} is on a different provider than STRIX_LLM={main_model}. "
+            "It uses the main model's key and endpoint, so both must be on "
             "the same provider."
         )
-    return name
 
 
 def provider_for_model(model_name: str, settings: Settings) -> StrixProvider:

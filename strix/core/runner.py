@@ -28,6 +28,7 @@ from strix.config.models import (
     configure_sdk_model_defaults,
     model_supports_images,
     provider_for_model,
+    resolve_effort_models,
     resolve_root_model,
     supports_strict_tool_schemas,
     uses_chat_completions_tool_schema,
@@ -40,6 +41,7 @@ from strix.core.action_approvals import (
 )
 from strix.core.agents import AgentCoordinator, BudgetPolicy
 from strix.core.execution import (
+    ChildModel,
     respawn_subagents,
     run_agent_loop,
 )
@@ -240,6 +242,7 @@ async def run_strix_scan(
     budget_policy: BudgetPolicy = "stop",
     model: str | None = None,
     root_model: str | None = None,
+    effort_models: Sequence[str] | None = None,
     cleanup_on_exit: bool = True,
     event_sink: StreamEventSink | None = None,
     root_instructions_override: str | None = None,
@@ -296,6 +299,11 @@ async def run_strix_scan(
     rules from every agent.
     ``root_model`` (default ``STRIX_ROOT_LLM``) runs the root agent alone on
     another model on the same provider; sub-agents stay on ``model``.
+    ``effort_models`` (default ``STRIX_EFFORT_LLMS``) lists sub-agent models on
+    the same provider from lowest to highest effort. The root gives each
+    sub-agent it spawns an effort from 1 to the length of the list, without
+    seeing the models, and the sub-agent runs on the model at that position.
+    With one model every sub-agent runs on it and the root is not asked.
     ``subagent_turn_limits`` maps a skill name to a soft turn limit for sub-agents
     spawned with that skill (the largest applies). Agents are warned 10 turns
     before it and reminded past it, but never stopped.
@@ -356,6 +364,11 @@ async def run_strix_scan(
     root_chat_completions_tools = uses_chat_completions_tool_schema(root_llm, settings)
     root_strict_tool_schemas = supports_strict_tool_schemas(root_llm)
     root_supports_images = model_supports_images(root_llm)
+    resolved_effort_models = resolve_effort_models(resolved_model, settings, effort_models)
+    if resolved_effort_models:
+        logger.info("Sub-agent effort models, lowest first: %s", resolved_effort_models)
+    # One model leaves the root nothing to choose: every sub-agent runs on it.
+    effort_levels = len(resolved_effort_models) if len(resolved_effort_models) > 1 else 0
 
     if budget_policy not in ("stop", "pause"):
         raise ValueError(f"unknown budget_policy: {budget_policy!r}")
@@ -503,18 +516,20 @@ async def run_strix_scan(
             # error: hand it back as a tool result so the agent can correct itself.
             tool_not_found_behavior="return_error_to_model",
         )
-        root_run_config = run_config
-        if resolved_root_model:
-            root_run_config = dataclasses.replace(
+
+        def run_config_for(name: str) -> RunConfig:
+            return dataclasses.replace(
                 run_config,
-                model=root_llm,
-                model_provider=provider_for_model(root_llm, settings),
+                model=name,
+                model_provider=provider_for_model(name, settings),
                 model_settings=model_settings_for(
-                    model_name=root_llm,
+                    model_name=name,
                     extra_headers=settings.llm.extra_headers,
                     extra_body=settings.llm.extra_body,
                 ),
             )
+
+        root_run_config = run_config_for(root_llm) if resolved_root_model else run_config
         hooks = ReportUsageHooks(
             model=resolved_model,
             max_budget_usd=max_budget_usd,
@@ -623,6 +638,7 @@ async def run_strix_scan(
             coverage_tools=coverage_tools,
             proxy_tools=proxy,
             select_tools=select_tools,
+            effort_levels=effort_levels,
         )
 
         if not is_resume:
@@ -634,24 +650,54 @@ async def run_strix_scan(
                 skills=skills,
             )
 
-        child_agent_builder = make_child_factory(
+        child_factory_for = functools.partial(
+            make_child_factory,
             scan_mode=scan_mode,
             is_whitebox=is_whitebox,
             is_diff_scoped=is_diff_scoped,
             interactive=interactive,
             parallel_tool_calls=settings.llm.parallel_tool_calls,
-            chat_completions_tools=chat_completions_tools,
-            strict_tool_schemas=strict_tool_schemas,
             system_prompt_context=scope_context,
-            supports_images=supports_images,
             report_tool=report_tool,
             coverage_tools=coverage_tools,
             proxy_tools=proxy,
             select_tools=select_tools,
         )
+        child_agent_builder = child_factory_for(
+            chat_completions_tools=chat_completions_tools,
+            strict_tool_schemas=strict_tool_schemas,
+            supports_images=supports_images,
+        )
+        # Each effort model has its own tool-schema dialect, image input and API
+        # route. The main model gets an entry too, so a sub-agent given it by
+        # effort is saved with it and stays on it when a resume changes the main model.
+        child_models: dict[str, ChildModel] = {}
+        for effort_model in resolved_effort_models:
+            if effort_model in child_models:
+                continue
+            effort_supports_images = model_supports_images(effort_model)
+            child_models[effort_model] = ChildModel(
+                factory=child_factory_for(
+                    chat_completions_tools=uses_chat_completions_tool_schema(
+                        effort_model, settings
+                    ),
+                    strict_tool_schemas=supports_strict_tool_schemas(effort_model),
+                    supports_images=effort_supports_images,
+                ),
+                run_config=run_config_for(effort_model),
+                context={
+                    LLM_MODEL_KEY: effort_model,
+                    "supports_images": effort_supports_images,
+                },
+            )
 
-        async def spawn_child_agent(**kwargs: Any) -> dict[str, Any]:
+        async def spawn_child_agent(*, effort: int | None = None, **kwargs: Any) -> dict[str, Any]:
+            if effort is not None:
+                kwargs["model"] = resolved_effort_models[effort - 1]
+            elif len(resolved_effort_models) == 1:
+                kwargs["model"] = resolved_effort_models[0]
             return await start_child_agent(
+                child_models=child_models,
                 coordinator=coordinator,
                 factory=child_agent_builder,
                 agents_db_path=agents_db,
@@ -704,6 +750,7 @@ async def run_strix_scan(
                 root_id=root_id,
                 event_sink=event_sink,
                 hooks=hooks,
+                child_models=child_models,
             )
 
         initial_input: Any = [] if is_resume else root_task

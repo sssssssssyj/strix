@@ -42,6 +42,7 @@ def _settings() -> Any:
         llm=types.SimpleNamespace(
             model="openai/gpt-4o",
             root_model=None,
+            effort_models=[],
             reasoning_effort="high",
             force_required_tool_choice=False,
             parallel_tool_calls=False,

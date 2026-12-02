@@ -816,16 +816,16 @@ def resolve_effort_models(
 
 def _require_main_connection(setting: str, name: str, main_model: str, settings: Settings) -> None:
     """Refuse a second model that the main model's key and endpoint cannot serve."""
-    # Behind one LLM_API_BASE every model goes to that endpoint, whatever its prefix.
-    same_endpoint = bool(settings.llm.api_base) and not (
-        codex.subscription_model(name) or codex.subscription_model(main_model)
+    # Only an unwrapped chatgpt/ model uses the subscription client.
+    if codex.auth_mode(name) == codex.auth_mode(main_model) and (
+        settings.llm.api_base or _credentials_route(name) == _credentials_route(main_model)
+    ):
+        return
+    raise ValueError(
+        f"{setting}={name} is on a different provider than STRIX_LLM={main_model}. "
+        "It uses the main model's key and endpoint, so both must be on "
+        "the same provider."
     )
-    if not same_endpoint and _credentials_route(name) != _credentials_route(main_model):
-        raise ValueError(
-            f"{setting}={name} is on a different provider than STRIX_LLM={main_model}. "
-            "It uses the main model's key and endpoint, so both must be on "
-            "the same provider."
-        )
 
 
 def provider_for_model(model_name: str, settings: Settings) -> StrixProvider:
@@ -833,12 +833,16 @@ def provider_for_model(model_name: str, settings: Settings) -> StrixProvider:
     return StrixProvider(use_responses=resolve_api_type(model_name, settings) == "responses")
 
 
+def _provider_model_name(model_name: str) -> str:
+    """Provider model ID after removing one optional SDK adapter prefix."""
+    name = model_name.strip().lower()
+    adapter, sep, rest = name.partition("/")
+    return rest if sep and adapter in {"litellm", "any-llm"} else name
+
+
 def _credentials_route(model_name: str) -> str:
-    """Whose credentials a model is called with: the subscription's or a provider's."""
-    name = model_name.strip().lower().removeprefix("litellm/")
-    if codex.subscription_model(name):
-        return "chatgpt"
-    prefix, _, rest = name.partition("/")
+    """The provider whose credentials the underlying model uses."""
+    prefix, _, rest = _provider_model_name(model_name).partition("/")
     return prefix if rest else "openai"
 
 
@@ -847,13 +851,8 @@ def _mirror_api_key_to_provider_env(model_name: str | None, api_key: str) -> Non
         return
     import litellm
 
-    name = model_name.strip()
-    for prefix in ("litellm/", "any-llm/"):
-        if name.lower().startswith(prefix):
-            name = name[len(prefix) :]
-            break
     try:
-        report = litellm.validate_environment(model=name.lower())
+        report = litellm.validate_environment(model=_provider_model_name(model_name))
     except Exception:  # noqa: BLE001
         return
     for env_key in report.get("missing_keys") or []:

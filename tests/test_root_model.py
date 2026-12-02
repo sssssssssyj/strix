@@ -189,6 +189,8 @@ def test_a_root_model_is_resolved_and_an_override_wins() -> None:
         (MAIN, "anthropic/claude-sonnet-4-5"),
         (MAIN, "chatgpt/gpt-5"),
         ("chatgpt/gpt-5", ROOT),
+        ("chatgpt/gpt-5", "any-llm/chatgpt/gpt-5"),
+        ("chatgpt/gpt-5", "litellm/chatgpt/gpt-5"),
         ("openrouter/openai/gpt-5", ROOT),
     ],
 )

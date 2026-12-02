@@ -78,6 +78,22 @@ def test_an_effort_model_on_another_provider_is_refused() -> None:
     assert resolve_effort_models(MAIN, _settings(names, api_base="https://gw.example/v1")) == names
 
 
+def test_openrouter_effort_model_can_use_any_llm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    main = "openrouter/openai/gpt-5"
+    names = ["any-llm/openrouter/openai/gpt-5-nano"]
+
+    assert resolve_effort_models(main, _settings(names, main=main)) == names
+
+
+def test_any_llm_adapter_does_not_make_different_providers_equivalent() -> None:
+    main = "any-llm/openrouter/openai/gpt-5"
+    names = ["any-llm/anthropic/claude-sonnet-4-5"]
+
+    with pytest.raises(ValueError, match="different provider"):
+        resolve_effort_models(main, _settings(names, main=main))
+
+
 def test_a_changed_connection_drops_the_stored_effort_models(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
